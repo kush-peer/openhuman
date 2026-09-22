@@ -9,6 +9,7 @@
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
 
+use crate::openhuman::memory_store::safety;
 use crate::openhuman::memory_store::types::{
     GraphRelationRecord, MemoryItemKind, NamespaceMemoryHit, NamespaceQueryResult,
     NamespaceRetrievalContext, RetrievalScoreBreakdown,
@@ -151,7 +152,14 @@ impl UnifiedMemory {
         limit: u32,
         exclude_session_id: Option<&str>,
     ) -> Result<Vec<NamespaceMemoryHit>, String> {
-        let ns = Self::sanitize_namespace(namespace);
+        // Must match the write path's exact order (`upsert_document` /
+        // `upsert_document_metadata_only` in documents.rs): redact PII first,
+        // sanitize second. Sanitizing first (the previous bug) replaces the
+        // punctuation a PII pattern relies on (e.g. the dots in a CPF) before
+        // redaction ever runs, so the computed lookup namespace silently
+        // diverges from the stored one and every document under it becomes
+        // unreachable via recall/search (#5164 follow-up).
+        let ns = Self::normalize_lookup_namespace(namespace);
         let exclude_session_id = exclude_session_id
             .map(str::trim)
             .filter(|id| !id.is_empty());
@@ -425,8 +433,8 @@ impl UnifiedMemory {
         query: &str,
         limit: u32,
     ) -> Result<NamespaceRetrievalContext, String> {
-        let ns = Self::sanitize_namespace(namespace);
-        let hits = self.query_namespace_hits(&ns, query, limit).await?;
+        let ns = Self::normalize_lookup_namespace(namespace);
+        let hits = self.query_namespace_hits(namespace, query, limit).await?;
         Ok(NamespaceRetrievalContext {
             namespace: ns,
             query: Some(query.to_string()),
@@ -442,7 +450,7 @@ impl UnifiedMemory {
         namespace: &str,
         limit: u32,
     ) -> Result<Vec<NamespaceMemoryHit>, String> {
-        let ns = Self::sanitize_namespace(namespace);
+        let ns = Self::normalize_lookup_namespace(namespace);
         let docs = self.load_documents_for_scope(&ns).await?;
         let kvs = self.kv_records_for_scope(&ns).await?;
         let graph_relations = self
@@ -569,14 +577,25 @@ impl UnifiedMemory {
         namespace: &str,
         limit: u32,
     ) -> Result<NamespaceRetrievalContext, String> {
-        let ns = Self::sanitize_namespace(namespace);
-        let hits = self.recall_namespace_memories(&ns, limit).await?;
+        let ns = Self::normalize_lookup_namespace(namespace);
+        let hits = self.recall_namespace_memories(namespace, limit).await?;
         Ok(NamespaceRetrievalContext {
             namespace: ns,
             query: None,
             context_text: Self::format_context_text(&hits, None),
             hits,
         })
+    }
+
+    pub(crate) fn normalize_lookup_namespace(namespace: &str) -> String {
+        let redacted = safety::pii::redact_pii(namespace).value;
+        let normalized = Self::sanitize_namespace(&redacted);
+        tracing::debug!(
+            namespace_was_redacted = redacted.as_str() != namespace,
+            normalized_namespace_len = normalized.len(),
+            "[memory_namespace_lookup] normalized lookup scope"
+        );
+        normalized
     }
 
     async fn load_chunks_for_scope(&self, namespace: &str) -> Result<Vec<StoredChunk>, String> {
